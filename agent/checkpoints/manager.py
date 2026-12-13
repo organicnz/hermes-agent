@@ -72,11 +72,13 @@ logger = logging.getLogger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
+
 def _resolve_checkpoint_base() -> Path:
     """Active profile's checkpoint root, resolved per call: under the multiplexed gateway one
     process serves every profile, so an import-time value would write every profile's
     code-edit checkpoints into the launch profile's store."""
     return get_hermes_home() / "checkpoints"
+
 
 # Single shared store directory under the checkpoint base.
 _STORE_DIRNAME = "store"
@@ -166,12 +168,13 @@ _GIT_TIMEOUT: int = max(10, min(60, env_int("HERMES_CHECKPOINT_TIMEOUT", 30)))
 _MAX_FILES = 50_000
 
 # Valid git commit hash pattern: 4–40 hex chars (short or full SHA-1/SHA-256).
-_COMMIT_HASH_RE = re.compile(r'^[0-9a-fA-F]{4,64}$')
+_COMMIT_HASH_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
 
 
 # ---------------------------------------------------------------------------
 # Input validation helpers
 # ---------------------------------------------------------------------------
+
 
 def _validate_commit_hash(commit_hash: str) -> Optional[str]:
     """Validate a commit hash to prevent git argument injection.
@@ -211,6 +214,7 @@ def _validate_file_path(file_path: str, working_dir: str) -> Optional[str]:
 # Path / hash helpers
 # ---------------------------------------------------------------------------
 
+
 def _normalize_path(path_value: str) -> Path:
     """Return a canonical absolute path for checkpoint operations."""
     return Path(path_value).expanduser().resolve()
@@ -233,6 +237,129 @@ def _store_has_head(store: Path) -> bool:
 
 def _index_path(store: Path, dir_hash: str) -> Path:
     return store / _INDEXES_DIRNAME / dir_hash
+
+
+def _index_lock_path(index_file: Path) -> Path:
+    """Git's lock file for a per-project index: ``<index>.lock`` beside it."""
+    return index_file.with_name(index_file.name + ".lock")
+
+
+def _lock_holder_alive(lock: Path) -> Optional[bool]:
+    """True when a live process holds the lock, False when nobody does.
+
+    None when no holder-check tool is available — callers must then refuse to
+    delete: an unchecked removal could tear the index out from under a live
+    git process.
+    """
+    for argv in (["lsof", "-t", "--", str(lock)], ["fuser", str(lock)]):
+        tool = shutil.which(argv[0])
+        if tool is None:
+            continue
+        try:
+            proc = subprocess.run(
+                [tool, *argv[1:]], capture_output=True, timeout=5, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        # lsof: rc 0 = holder(s) listed, rc 1 = none. fuser: rc 0 = in use,
+        # rc 1 = not in use. Any other rc is a tool error, not an answer.
+        if proc.returncode == 0:
+            return True
+        if proc.returncode == 1:
+            return False
+    return None
+
+
+def _clear_stale_index_lock(index_file: Path) -> bool:
+    """Remove a git index lock no live process holds; True when one was removed.
+
+    A killed or timed-out ``git add`` leaves ``indexes/<hash>.lock`` behind and
+    every later index operation then fails rc=128 — the 168-drop window of
+    Dec 12-13 2026 was one such stale lock (verifier t_8171e006 #4163). A lock
+    WITH a live holder is left alone; the retry path handles real contention.
+    """
+    lock = _index_lock_path(index_file)
+    try:
+        if not lock.exists():
+            return False
+        alive = _lock_holder_alive(lock)
+        if alive is None:
+            logger.warning(
+                "Checkpoint index lock present but no holder-check tool available; leaving it: %s",
+                lock,
+            )
+            return False
+        if alive:
+            return False
+        mtime = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(lock.stat().st_mtime))
+        lock.unlink()
+        logger.warning(
+            "Removed stale checkpoint index lock (no live holder, mtime %s): %s",
+            mtime,
+            lock,
+        )
+        return True
+    except OSError as exc:
+        logger.warning("Could not clear checkpoint index lock %s: %s", lock, exc)
+        return False
+
+
+def _looks_like_lock_failure(err: str) -> bool:
+    """Git's stale/held index-lock messages (the rc=128 pair).
+
+    Git quotes the lock path it could not create: ``.git/index.lock`` for a
+    shared index, ``indexes/<hash>.lock`` for the per-project checkpoint
+    index — so match the ``'.lock': File exists`` shape and the held-lock
+    hint rather than one literal path.
+    """
+    return (
+        ".lock': File exists" in err or "another git process seems to be running" in err
+    )
+
+
+_LOCK_RETRY_DELAYS = (0.5, 1.5)
+
+
+def _stage_with_lock_retry(stage_fn, index_file: Path) -> tuple[bool, str]:
+    """Run the staging call, clearing stale locks and retrying bounded times.
+
+    Genuine contention (a live holder) gets the retry window; a stale lock is
+    cleared before each retry. Returns the last (ok, err).
+    """
+    ok, err = stage_fn()
+    if ok or not _looks_like_lock_failure(err):
+        return ok, err
+    for delay in _LOCK_RETRY_DELAYS:
+        time.sleep(delay)
+        _clear_stale_index_lock(index_file)
+        ok, err = stage_fn()
+        if ok:
+            break
+    return ok, err
+
+
+def _record_checkpoint_failure(
+    store: Path, dir_hash: str, working_dir: str, err: str
+) -> None:
+    """Append an observable failure signal so dropped checkpoints stay detectable.
+
+    Error-level git logs alone were not enough: 168 consecutive drops left no
+    queryable record that snapshotting was broken for a project.
+    """
+    try:
+        store.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "ts": time.time(),
+            "dir_hash": dir_hash,
+            "workdir": working_dir,
+            "error": err[:500],
+        }
+        with open(store / "failures.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    except OSError as exc:
+        logger.error(
+            "Could not record checkpoint failure signal for %s: %s", working_dir, exc
+        )
 
 
 def _store_pathspecs(base: Path, working_dir) -> list[str]:
@@ -283,7 +410,9 @@ def _unstage_store(store: Path, working_dir, index_file: Path) -> None:
     if paths:
         _run_git(
             ["rm", "--cached", "-r", "-f", "-q", "--ignore-unmatch", "--", *paths],
-            store, working_dir, index_file=index_file,
+            store,
+            working_dir,
+            index_file=index_file,
         )
 
 
@@ -295,16 +424,34 @@ def _unstage_excluded(store: Path, working_dir, index_file: Path) -> bool:
     every later snapshot.
     """
     ok, out, _ = _run_git(
-        ["ls-files", "--cached", "--ignored", "-z", f"--exclude-from={store / 'info' / 'exclude'}"],
-        store, working_dir, index_file=index_file,
+        [
+            "ls-files",
+            "--cached",
+            "--ignored",
+            "-z",
+            f"--exclude-from={store / 'info' / 'exclude'}",
+        ],
+        store,
+        working_dir,
+        index_file=index_file,
     )
     if not ok:
         return False
     paths = [p for p in out.split("\x00") if p]
     for i in range(0, len(paths), 200):
         ok, _, _ = _run_git(
-            ["rm", "--cached", "-f", "-q", "--ignore-unmatch", "--", *paths[i:i + 200]],
-            store, working_dir, index_file=index_file,
+            [
+                "rm",
+                "--cached",
+                "-f",
+                "-q",
+                "--ignore-unmatch",
+                "--",
+                *paths[i : i + 200],
+            ],
+            store,
+            working_dir,
+            index_file=index_file,
             extra_env={"GIT_LITERAL_PATHSPECS": "1"},
         )
         if not ok:
@@ -359,7 +506,9 @@ def _save_ledger(store: Path, dir_hash: str, ledger: dict[str, dict]) -> None:
         tmp.write_text(json.dumps(ledger), encoding="utf-8")
         tmp.replace(path)
     except OSError:
-        logger.debug("Failed to save agent-write ledger for %s", dir_hash, exc_info=True)
+        logger.debug(
+            "Failed to save agent-write ledger for %s", dir_hash, exc_info=True
+        )
 
 
 def _ref_name(dir_hash: str) -> str:
@@ -392,6 +541,7 @@ def _project_meta_path(store: Path, dir_hash: str) -> Path:
 # Git env
 # ---------------------------------------------------------------------------
 
+
 def _git_env(
     store: Path,
     working_dir: str,
@@ -418,7 +568,9 @@ def _git_env(
     # rewrite would change which ~/.gitconfig the isolation vars are hiding.
     from terminal_backends.local import build_subprocess_env
 
-    env = selected_git_env(build_subprocess_env(scrub_secrets=False, inherit_profile_home=False))
+    env = selected_git_env(
+        build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
+    )
     env["GIT_DIR"] = str(store)
     env["GIT_WORK_TREE"] = str(normalized_working_dir)
     env.pop("GIT_NAMESPACE", None)
@@ -451,11 +603,15 @@ def _run_git(
     normalized_working_dir = _normalize_path(working_dir)
     if not normalized_working_dir.exists():
         msg = f"working directory not found: {normalized_working_dir}"
-        logger.error("Git command skipped: %s (%s)", " ".join(["git"] + list(args)), msg)
+        logger.error(
+            "Git command skipped: %s (%s)", " ".join(["git"] + list(args)), msg
+        )
         return False, "", msg
     if not normalized_working_dir.is_dir():
         msg = f"working directory is not a directory: {normalized_working_dir}"
-        logger.error("Git command skipped: %s (%s)", " ".join(["git"] + list(args)), msg)
+        logger.error(
+            "Git command skipped: %s (%s)", " ".join(["git"] + list(args)), msg
+        )
         return False, "", msg
 
     env = _git_env(store, str(normalized_working_dir), index_file=index_file)
@@ -469,7 +625,11 @@ def _run_git(
 
     try:
         # NUL-delimited git output contains literal filenames, not text lines.
-        text_options = {} if "-z" in args else {"text": True, "encoding": "utf-8", "errors": "replace"}
+        text_options = (
+            {}
+            if "-z" in args
+            else {"text": True, "encoding": "utf-8", "errors": "replace"}
+        )
         result = subprocess.run(
             cmd,
             capture_output=True,
@@ -486,11 +646,17 @@ def _run_git(
         )
         ok = result.returncode == 0
         stdout = os.fsdecode(result.stdout) if "-z" in args else result.stdout.strip()
-        stderr = result.stderr.decode("utf-8", errors="replace").strip() if "-z" in args else result.stderr.strip()
+        stderr = (
+            result.stderr.decode("utf-8", errors="replace").strip()
+            if "-z" in args
+            else result.stderr.strip()
+        )
         if not ok and result.returncode not in allowed_returncodes:
             logger.error(
                 "Git command failed: %s (rc=%d) stderr=%s",
-                " ".join(cmd), result.returncode, stderr,
+                " ".join(cmd),
+                result.returncode,
+                stderr,
             )
         return ok, stdout, stderr
     except subprocess.TimeoutExpired:
@@ -503,14 +669,23 @@ def _run_git(
             logger.error("Git executable not found: %s", " ".join(cmd), exc_info=True)
             return False, "", "git not found"
         msg = f"working directory not found: {normalized_working_dir}"
-        logger.error("Git command failed before execution: %s (%s)", " ".join(cmd), msg, exc_info=True)
+        logger.error(
+            "Git command failed before execution: %s (%s)",
+            " ".join(cmd),
+            msg,
+            exc_info=True,
+        )
         return False, "", msg
     except Exception as exc:
-        logger.error("Unexpected git error running %s: %s", " ".join(cmd), exc, exc_info=True)
+        logger.error(
+            "Unexpected git error running %s: %s", " ".join(cmd), exc, exc_info=True
+        )
         return False, "", str(exc)
 
 
-def _git_out(args: list[str], store: Path, working_dir: str, rc: Optional[set[int]] = None) -> str:
+def _git_out(
+    args: list[str], store: Path, working_dir: str, rc: Optional[set[int]] = None
+) -> str:
     """stdout of a successful git call, else ``""``."""
     ok, out, _ = _run_git(args, store, working_dir, allowed_returncodes=rc)
     return out if ok else ""
@@ -518,7 +693,12 @@ def _git_out(args: list[str], store: Path, working_dir: str, rc: Optional[set[in
 
 def _ref_tip(store: Path, working_dir: str, ref: str) -> Optional[str]:
     """Commit sha at ``ref``, or None when the ref does not exist yet."""
-    return _git_out(["rev-parse", "--verify", ref + "^{commit}"], store, working_dir, {128}) or None
+    return (
+        _git_out(
+            ["rev-parse", "--verify", ref + "^{commit}"], store, working_dir, {128}
+        )
+        or None
+    )
 
 
 def _unlink_quiet(path: Path) -> None:
@@ -531,6 +711,7 @@ def _unlink_quiet(path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Store initialisation + legacy migration
 # ---------------------------------------------------------------------------
+
 
 def _migrate_legacy_store(base: Path) -> Optional[Path]:
     """Move pre-v2 per-project shadow repos into a ``legacy-<ts>/`` dir.
@@ -595,7 +776,9 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
         _migrate_legacy_store(base)
 
     if (store / "HEAD").exists():
-        _write_default_excludes(store)  # a store made by an older build gets new excludes too
+        _write_default_excludes(
+            store
+        )  # a store made by an older build gets new excludes too
         return None
 
     store.mkdir(parents=True, exist_ok=True)
@@ -607,13 +790,20 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
     # subprocess with just the config-isolation env vars.
     from terminal_backends.local import build_subprocess_env
 
-    init_env = selected_git_env(build_subprocess_env(scrub_secrets=False, inherit_profile_home=False))
+    init_env = selected_git_env(
+        build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
+    )
     init_env["GIT_CONFIG_GLOBAL"] = os.devnull
     init_env["GIT_CONFIG_SYSTEM"] = os.devnull
     init_env["GIT_CONFIG_NOSYSTEM"] = "1"
     # Drop any inherited GIT_* that would interfere.
-    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE",
-              "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+    for k in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
         init_env.pop(k, None)
     try:
         git = resolve_usable_git(init_env)
@@ -621,8 +811,12 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
             return "Shadow store init failed: git is not installed or not on PATH"
         result = subprocess.run(
             [git, "init", "--bare", str(store)],
-            capture_output=True, text=True, encoding='utf-8', errors='replace',
-            env=init_env, timeout=_GIT_TIMEOUT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=init_env,
+            timeout=_GIT_TIMEOUT,
             stdin=subprocess.DEVNULL,
             creationflags=windows_hide_flags(),
             check=False,
@@ -699,8 +893,11 @@ def _register_project(store: Path, working_dir: str) -> None:
     dir_hash = _project_hash(working_dir)
     meta_path = _project_meta_path(store, dir_hash)
     now = time.time()
-    meta: dict = {"workdir": str(_normalize_path(working_dir)),
-                  "created_at": now, "last_touch": now}
+    meta: dict = {
+        "workdir": str(_normalize_path(working_dir)),
+        "created_at": now,
+        "last_touch": now,
+    }
     evidence = _volume_evidence(_normalize_path(working_dir))
     if evidence:
         meta.update(evidence)
@@ -803,12 +1000,14 @@ def _pre_v2_shadow_repos(base: Path) -> list[dict]:
                 # not evidence the project is gone — never delete on it.
                 workdir = None
                 marker_unreadable = True
-        out.append({
-            "path": child,
-            "workdir": workdir,
-            "exists": bool(workdir) and Path(workdir).exists(),
-            "marker_unreadable": marker_unreadable,
-        })
+        out.append(
+            {
+                "path": child,
+                "workdir": workdir,
+                "exists": bool(workdir) and Path(workdir).exists(),
+                "marker_unreadable": marker_unreadable,
+            }
+        )
     return out
 
 
@@ -838,7 +1037,8 @@ def _dir_file_count(path: str) -> int:
                         count += 1
                 elif not any(
                     # git applies slash-less patterns (``*.log``) to directories too
-                    fnmatch.fnmatchcase(name, p) for p in directory_patterns + file_patterns
+                    fnmatch.fnmatchcase(name, p)
+                    for p in directory_patterns + file_patterns
                 ):
                     retained_directories.append(name)
                 if count > _MAX_FILES:
@@ -880,6 +1080,7 @@ def _dir_size_bytes(path: Path) -> int:
 # ---------------------------------------------------------------------------
 # CheckpointManager
 # ---------------------------------------------------------------------------
+
 
 class CheckpointManager:
     """Manages automatic filesystem checkpoints.
@@ -930,6 +1131,7 @@ class CheckpointManager:
         Classifies the task's backend at call time (nothing is remembered), so /rollback is
         refused before the first mutation and follows a backend change within the session."""
         from terminal_backends.workspace_paths import container_backend_for_task
+
         backend = container_backend_for_task(task_id)
         if backend is None:
             return None
@@ -986,24 +1188,48 @@ class CheckpointManager:
         abs_dir = str(_normalize_path(working_dir))
         store = _store_path()
         if not (store / "HEAD").exists():
-            return {"success": False, "error": "No checkpoints exist for this directory"}
+            return {
+                "success": False,
+                "error": "No checkpoints exist for this directory",
+            }
 
         dir_hash = _project_hash(abs_dir)
         index_file = _index_path(store, dir_hash)
 
         # Stage the current tree so the name-only diff sees new files too.
-        _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
-                 timeout=_GIT_TIMEOUT * 2, index_file=index_file)
+        _run_git(
+            _stage_all_args(store.parent, abs_dir),
+            store,
+            abs_dir,
+            timeout=_GIT_TIMEOUT * 2,
+            index_file=index_file,
+        )
         ok, names_out, err = _run_git(
-            ["diff", "--name-only", "-z", commit_hash, "--cached",
-             *_exclude_store_args(store.parent, abs_dir)],
-            store, abs_dir, index_file=index_file,
+            [
+                "diff",
+                "--name-only",
+                "-z",
+                commit_hash,
+                "--cached",
+                *_exclude_store_args(store.parent, abs_dir),
+            ],
+            store,
+            abs_dir,
+            index_file=index_file,
         )
         # Reset the index back to the project ref so it doesn't drift.
-        _run_git(["read-tree", _ref_name(dir_hash)], store, abs_dir,
-                 index_file=index_file, allowed_returncodes={128})
+        _run_git(
+            ["read-tree", _ref_name(dir_hash)],
+            store,
+            abs_dir,
+            index_file=index_file,
+            allowed_returncodes={128},
+        )
         if not ok:
-            return {"success": False, "error": f"Could not compute changed files: {err}"}
+            return {
+                "success": False,
+                "error": f"Could not compute changed files: {err}",
+            }
 
         # Read the same marker-walked project key as record_agent_write.
         ledger = _load_ledger(store, self._ledger_key(abs_dir))
@@ -1012,8 +1238,7 @@ class CheckpointManager:
             # not written any files here since the ledger was introduced).
             # Signal callers to fall back to a full restore rather than
             # skipping every file.
-            return {"success": True, "restore": [], "skipped": [],
-                    "ledger_empty": True}
+            return {"success": True, "restore": [], "skipped": [], "ledger_empty": True}
         restore: list[str] = []
         skipped: list[str] = []
         for rel in filter(None, names_out.split("\x00")):
@@ -1044,6 +1269,7 @@ class CheckpointManager:
         directory is the agent's sandbox's, not this host's.
         """
         from tools.context import host_feature_enabled
+
         if not self.enabled or not host_feature_enabled("checkpoints"):
             return False
 
@@ -1079,7 +1305,8 @@ class CheckpointManager:
         ref = _ref_name(_project_hash(abs_dir))
         ok, stdout, _ = _run_git(
             ["log", ref, "--format=%H|%h|%aI|%s", "-n", str(self.max_snapshots)],
-            store, abs_dir,
+            store,
+            abs_dir,
             allowed_returncodes={128, 129},
         )
 
@@ -1101,7 +1328,8 @@ class CheckpointManager:
                 }
                 stat_ok, stat_out, _ = _run_git(
                     ["diff", "--shortstat", f"{parts[0]}~1", parts[0]],
-                    store, abs_dir,
+                    store,
+                    abs_dir,
                     allowed_returncodes={128, 129},
                 )
                 if stat_ok and stat_out:
@@ -1135,13 +1363,13 @@ class CheckpointManager:
     @staticmethod
     def _parse_shortstat(stat_line: str, entry: dict) -> None:
         """Parse git --shortstat output into entry dict."""
-        m = re.search(r'(\d+) file', stat_line)
+        m = re.search(r"(\d+) file", stat_line)
         if m:
             entry["files_changed"] = int(m.group(1))
-        m = re.search(r'(\d+) insertion', stat_line)
+        m = re.search(r"(\d+) insertion", stat_line)
         if m:
             entry["insertions"] = int(m.group(1))
-        m = re.search(r'(\d+) deletion', stat_line)
+        m = re.search(r"(\d+) deletion", stat_line)
         if m:
             entry["deletions"] = int(m.group(1))
 
@@ -1164,10 +1392,15 @@ class CheckpointManager:
         store = _store_path()
 
         if not (store / "HEAD").exists():
-            return {"success": False, "error": "No checkpoints exist for this directory"}
+            return {
+                "success": False,
+                "error": "No checkpoints exist for this directory",
+            }
 
         ok, _, _err = _run_git(
-            ["cat-file", "-t", commit_hash], store, abs_dir,
+            ["cat-file", "-t", commit_hash],
+            store,
+            abs_dir,
         )
         if not ok:
             return {"success": False, "error": f"Checkpoint '{commit_hash}' not found"}
@@ -1176,27 +1409,40 @@ class CheckpointManager:
         index_file = _index_path(store, dir_hash)
 
         # Stage current state into the per-project index to compare.
-        _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
-                 timeout=_GIT_TIMEOUT * 2, index_file=index_file)
+        _run_git(
+            _stage_all_args(store.parent, abs_dir),
+            store,
+            abs_dir,
+            timeout=_GIT_TIMEOUT * 2,
+            index_file=index_file,
+        )
 
         # A checkpoint taken before the store was excluded may still contain it; never
         # report the store as a change against such a checkpoint.
         store_excludes = _exclude_store_args(store.parent, abs_dir)
         ok_stat, stat_out, _ = _run_git(
             ["diff", "--stat", commit_hash, "--cached", *store_excludes],
-            store, abs_dir, index_file=index_file,
+            store,
+            abs_dir,
+            index_file=index_file,
         )
         ok_diff, diff_out, _ = _run_git(
             ["diff", commit_hash, "--cached", "--no-color", *store_excludes],
-            store, abs_dir, index_file=index_file,
+            store,
+            abs_dir,
+            index_file=index_file,
         )
 
         # Reset staged tree back to the project's last checkpoint so the
         # index doesn't drift out of sync with the ref.
         ref = _ref_name(dir_hash)
-        _run_git(["read-tree", ref], store, abs_dir,
-                 index_file=index_file,
-                 allowed_returncodes={128})
+        _run_git(
+            ["read-tree", ref],
+            store,
+            abs_dir,
+            index_file=index_file,
+            allowed_returncodes={128},
+        )
 
         if not ok_stat and not ok_diff:
             return {"success": False, "error": "Could not generate diff"}
@@ -1258,6 +1504,7 @@ class CheckpointManager:
         """
         from agent.checkpoints.pruning import PruneError, store_lock
         from tools.context import host_feature_refusal
+
         if refusal := host_feature_refusal("checkpoints", "Checkpoint restore"):
             return {"success": False, "error": refusal}
 
@@ -1267,7 +1514,9 @@ class CheckpointManager:
         except (PruneError, OSError) as exc:
             return {"success": False, "error": str(exc)}
 
-    def _restore(self, working_dir: str, commit_hash: str, file_path: str | None, safe: bool) -> dict:
+    def _restore(
+        self, working_dir: str, commit_hash: str, file_path: str | None, safe: bool
+    ) -> dict:
         hash_err = _validate_commit_hash(commit_hash)
         if hash_err:
             return {"success": False, "error": hash_err}
@@ -1282,17 +1531,27 @@ class CheckpointManager:
         store = _store_path()
 
         if not (store / "HEAD").exists():
-            return {"success": False, "error": "No checkpoints exist for this directory"}
+            return {
+                "success": False,
+                "error": "No checkpoints exist for this directory",
+            }
 
         ok, _, err = _run_git(
-            ["cat-file", "-t", commit_hash], store, abs_dir,
+            ["cat-file", "-t", commit_hash],
+            store,
+            abs_dir,
         )
         if not ok:
-            return {"success": False, "error": f"Checkpoint '{commit_hash}' not found",
-                    "debug": err or None}
+            return {
+                "success": False,
+                "error": f"Checkpoint '{commit_hash}' not found",
+                "debug": err or None,
+            }
 
         ok, tree_out, err = _run_git(
-            ["ls-tree", "-r", "-z", commit_hash], store, abs_dir,
+            ["ls-tree", "-r", "-z", commit_hash],
+            store,
+            abs_dir,
         )
         if not ok:
             return {"success": False, "error": f"Could not inspect checkpoint: {err}"}
@@ -1316,13 +1575,12 @@ class CheckpointManager:
                 def _scope_intersects_nested_repo(repo_path: str) -> bool:
                     repo_parts = tuple(PurePosixPath(repo_path).parts)
                     return (
-                        requested_parts[:len(repo_parts)] == repo_parts
-                        or repo_parts[:len(requested_parts)] == requested_parts
+                        requested_parts[: len(repo_parts)] == repo_parts
+                        or repo_parts[: len(requested_parts)] == requested_parts
                     )
 
                 blocked_repos = [
-                    repo for repo in nested_repos
-                    if _scope_intersects_nested_repo(repo)
+                    repo for repo in nested_repos if _scope_intersects_nested_repo(repo)
                 ]
 
                 # Literal paths below a gitlink have no tree entry to match.
@@ -1332,19 +1590,35 @@ class CheckpointManager:
                 # support. A disposable index avoids touching the project's
                 # index, refs or files before we know rollback is possible.
                 if not blocked_repos:
-                    with tempfile.TemporaryDirectory(prefix="restore-inspect-", dir=store) as scratch:
+                    with tempfile.TemporaryDirectory(
+                        prefix="restore-inspect-", dir=store
+                    ) as scratch:
                         inspect_index = Path(scratch) / "index"
                         ok, _, err = _run_git(
-                            ["read-tree", commit_hash], store, abs_dir,
+                            ["read-tree", commit_hash],
+                            store,
+                            abs_dir,
                             index_file=inspect_index,
                         )
                         if ok:
                             ok, selected, err = _run_git(
-                                ["ls-files", "--stage", "--error-unmatch", "-z", "--", file_path],
-                                store, abs_dir, index_file=inspect_index,
+                                [
+                                    "ls-files",
+                                    "--stage",
+                                    "--error-unmatch",
+                                    "-z",
+                                    "--",
+                                    file_path,
+                                ],
+                                store,
+                                abs_dir,
+                                index_file=inspect_index,
                             )
                         if not ok:
-                            return {"success": False, "error": f"Could not inspect restore selection: {err}"}
+                            return {
+                                "success": False,
+                                "error": f"Could not inspect restore selection: {err}",
+                            }
                     blocked_repos = [
                         record.split("\t", 1)[1]
                         for record in selected.split("\x00")
@@ -1352,9 +1626,14 @@ class CheckpointManager:
                     ]
                     store_paths = _store_pathspecs(store.parent, abs_dir)
                     selected_paths = [
-                        path for record in selected.split("\x00") if "\t" in record
+                        path
+                        for record in selected.split("\x00")
+                        if "\t" in record
                         for path in [record.split("\t", 1)[1]]
-                        if not any(path == sp or path.startswith(sp + "/") for sp in store_paths)
+                        if not any(
+                            path == sp or path.startswith(sp + "/")
+                            for sp in store_paths
+                        )
                     ]
                     if not selected_paths:
                         # An exclusion-only spec can match nothing. Checkout
@@ -1383,7 +1662,10 @@ class CheckpointManager:
         if safe and not file_path:
             plan = self._safe_restore_plan(abs_dir, commit_hash)
             if not plan.get("success"):
-                return {"success": False, "error": plan.get("error", "Safe-restore plan failed")}
+                return {
+                    "success": False,
+                    "error": plan.get("error", "Safe-restore plan failed"),
+                }
             if plan.get("ledger_empty"):
                 # No agent-write history to compare against — fall back to
                 # the classic full restore rather than restoring nothing.
@@ -1403,7 +1685,11 @@ class CheckpointManager:
                     }
 
         # Take a pre-rollback snapshot so you can undo the undo.
-        self._take(abs_dir, f"pre-rollback snapshot (restoring to {commit_hash[:8]})", prune=False)
+        self._take(
+            abs_dir,
+            f"pre-rollback snapshot (restoring to {commit_hash[:8]})",
+            prune=False,
+        )
 
         dir_hash = _project_hash(abs_dir)
         index_file = _index_path(store, dir_hash)
@@ -1416,7 +1702,9 @@ class CheckpointManager:
             for rel in restore_paths:
                 ok_in_commit, _, _ = _run_git(
                     ["cat-file", "-e", f"{commit_hash}:{rel}"],
-                    store, abs_dir, allowed_returncodes={1, 128},
+                    store,
+                    abs_dir,
+                    allowed_returncodes={1, 128},
                 )
                 if ok_in_commit:
                     checkout_targets.append(rel)
@@ -1439,7 +1727,9 @@ class CheckpointManager:
                         target.unlink()
                 except OSError as exc:
                     logger.warning(
-                        "Safe restore: could not remove %s: %s", rel, exc,
+                        "Safe restore: could not remove %s: %s",
+                        rel,
+                        exc,
                     )
                     failed_deletes.append(rel)
             if not checkout_targets:
@@ -1447,7 +1737,9 @@ class CheckpointManager:
             else:
                 ok, _stdout, err = _run_git(
                     ["checkout", commit_hash, "--", *checkout_targets],
-                    store, abs_dir, timeout=_GIT_TIMEOUT * 2,
+                    store,
+                    abs_dir,
+                    timeout=_GIT_TIMEOUT * 2,
                     index_file=index_file,
                     # Exact names from the plan: read as globs, `a[12].txt` would also
                     # check out `a1.txt`, the user edit the plan just chose to keep.
@@ -1459,13 +1751,23 @@ class CheckpointManager:
             # restaged the project index, and attribute pathspecs read
             # .gitattributes from it. A NUL-separated literal pathspec file
             # keeps long selections off the command line.
-            with tempfile.TemporaryDirectory(prefix="restore-select-", dir=store) as scratch:
+            with tempfile.TemporaryDirectory(
+                prefix="restore-select-", dir=store
+            ) as scratch:
                 spec_file = Path(scratch) / "pathspec"
-                spec_file.write_bytes(b"".join(os.fsencode(p) + b"\0" for p in selected_paths))
+                spec_file.write_bytes(
+                    b"".join(os.fsencode(p) + b"\0" for p in selected_paths)
+                )
                 ok, _stdout, err = _run_git(
-                    ["checkout", commit_hash, f"--pathspec-from-file={spec_file}",
-                     "--pathspec-file-nul"],
-                    store, abs_dir, timeout=_GIT_TIMEOUT * 2,
+                    [
+                        "checkout",
+                        commit_hash,
+                        f"--pathspec-from-file={spec_file}",
+                        "--pathspec-file-nul",
+                    ],
+                    store,
+                    abs_dir,
+                    timeout=_GIT_TIMEOUT * 2,
                     index_file=index_file,
                     extra_env={"GIT_LITERAL_PATHSPECS": "1"},
                 )
@@ -1474,17 +1776,30 @@ class CheckpointManager:
             # that out over the live store (it would rewind refs to the captured ones).
             store_excludes = _exclude_store_args(store.parent, abs_dir)[1:]
             ok, _stdout, err = _run_git(
-                ["checkout", commit_hash, "--", file_path if file_path else ".", *store_excludes],
-                store, abs_dir, timeout=_GIT_TIMEOUT * 2,
+                [
+                    "checkout",
+                    commit_hash,
+                    "--",
+                    file_path if file_path else ".",
+                    *store_excludes,
+                ],
+                store,
+                abs_dir,
+                timeout=_GIT_TIMEOUT * 2,
                 index_file=index_file,
             )
 
         if not ok:
-            return {"success": False, "error": f"Restore failed: {err}",
-                    "debug": err or None}
+            return {
+                "success": False,
+                "error": f"Restore failed: {err}",
+                "debug": err or None,
+            }
 
         ok2, reason_out, _ = _run_git(
-            ["log", "--format=%s", "-1", commit_hash], store, abs_dir,
+            ["log", "--format=%s", "-1", commit_hash],
+            store,
+            abs_dir,
         )
         reason = reason_out if ok2 else "unknown"
 
@@ -1529,12 +1844,25 @@ class CheckpointManager:
 
         # An explicitly checkpointed root owns its ledger even when an
         # ancestor carries a project marker. Prefer the nearest owner.
-        roots = [Path(meta["workdir"]) for meta in _list_projects(_store_path()) if meta.get("workdir")]
+        roots = [
+            Path(meta["workdir"])
+            for meta in _list_projects(_store_path())
+            if meta.get("workdir")
+        ]
         owners = [root for root in roots if candidate.is_relative_to(root)]
         if owners:
             return str(max(owners, key=lambda root: len(root.parts)))
-        markers = {".git", "pyproject.toml", "package.json", "Cargo.toml",
-                    "go.mod", "Makefile", "pom.xml", ".hg", "Gemfile"}
+        markers = {
+            ".git",
+            "pyproject.toml",
+            "package.json",
+            "Cargo.toml",
+            "go.mod",
+            "Makefile",
+            "pom.xml",
+            ".hg",
+            "Gemfile",
+        }
         home = Path.home().resolve()
         broad = {home, *home.parents}
         check = candidate
@@ -1568,6 +1896,9 @@ class CheckpointManager:
         dir_hash = _project_hash(working_dir)
         index_file = _index_path(store, dir_hash)
         ref = _ref_name(dir_hash)
+        # A stale lock from a killed/timed-out git process blocks every index
+        # operation below (read-tree included), so clear it before seeding.
+        _clear_stale_index_lock(index_file)
 
         # Seed the per-project index from the last checkpoint, if any, so the
         # diff/commit machinery sees only changes since then.  On first call,
@@ -1576,13 +1907,15 @@ class CheckpointManager:
             # Reset index to current ref tip to avoid accumulating stale paths.
             ok_ref, ref_commit, _ = _run_git(
                 ["rev-parse", "--verify", ref + "^{commit}"],
-                store, working_dir,
+                store,
+                working_dir,
                 allowed_returncodes={128},
             )
             if ok_ref and ref_commit:
                 _run_git(
                     ["read-tree", ref_commit],
-                    store, working_dir,
+                    store,
+                    working_dir,
                     index_file=index_file,
                     allowed_returncodes={128},
                 )
@@ -1599,11 +1932,24 @@ class CheckpointManager:
         # re-reads every tracked path, and a locked browser-profile file would fail it each time.
         _unstage_store(store, working_dir, index_file)
         if not _unstage_excluded(store, working_dir, index_file):
-            logger.debug("Checkpoint could not drop newly excluded paths from the index")
+            logger.debug(
+                "Checkpoint could not drop newly excluded paths from the index"
+            )
             return False
         ok, err = self._stage_with_oversize_preflight(store, working_dir, index_file)
         if not ok:
             logger.debug("Checkpoint git-add failed: %s", err)
+            return False
+        ok, err = _stage_with_lock_retry(
+            lambda: self._stage_with_oversize_preflight(store, working_dir, index_file),
+            index_file,
+        )
+        if not ok:
+            # Loud, not silent: error-level record (git's stderr rides in err)
+            # plus a durable failure signal in the store.
+            _clear_stale_index_lock(index_file)
+            logger.error("Checkpoint staging failed for %s: %s", working_dir, err)
+            _record_checkpoint_failure(store, dir_hash, working_dir, err)
             return False
 
         if self.max_file_size_mb > 0:
@@ -1616,7 +1962,8 @@ class CheckpointManager:
         # against HEAD would always show "new file" for every staged path).
         ok_ref, ref_commit, _ = _run_git(
             ["rev-parse", "--verify", ref + "^{commit}"],
-            store, working_dir,
+            store,
+            working_dir,
             allowed_returncodes={128},
         )
         has_ref = ok_ref and bool(ref_commit)
@@ -1624,7 +1971,8 @@ class CheckpointManager:
         if has_ref:
             ok_diff, _, _ = _run_git(
                 ["diff-index", "--cached", "--quiet", ref_commit],
-                store, working_dir,
+                store,
+                working_dir,
                 allowed_returncodes={1},
                 index_file=index_file,
             )
@@ -1635,7 +1983,8 @@ class CheckpointManager:
             # No ref yet — skip only if the index is empty.
             ok_ls, ls_out, _ = _run_git(
                 ["ls-files", "--cached"],
-                store, working_dir,
+                store,
+                working_dir,
                 index_file=index_file,
             )
             if ok_ls and not ls_out.strip():
@@ -1644,7 +1993,9 @@ class CheckpointManager:
 
         # Write tree from per-project index.
         ok_tree, tree_sha, err = _run_git(
-            ["write-tree"], store, working_dir,
+            ["write-tree"],
+            store,
+            working_dir,
             index_file=index_file,
         )
         if not ok_tree or not tree_sha:
@@ -1653,11 +2004,16 @@ class CheckpointManager:
 
         # A nested repository is stored as a gitlink, not its files: say so in
         # the checkpoint itself rather than only when a rollback is refused.
-        ok_ls, tree_out, _ = _run_git(["ls-tree", "-r", "-z", tree_sha], store, working_dir)
+        ok_ls, tree_out, _ = _run_git(
+            ["ls-tree", "-r", "-z", tree_sha], store, working_dir
+        )
         nested_repos = _gitlink_paths(tree_out) if ok_ls else []
         if nested_repos:
-            logger.info("Checkpoint of %s does not capture nested git repositories: %s",
-                        working_dir, ", ".join(nested_repos))
+            logger.info(
+                "Checkpoint of %s does not capture nested git repositories: %s",
+                working_dir,
+                ", ".join(nested_repos),
+            )
             # Listings read the subject (%s), which ends at the first blank
             # line, so keep a multiline reason (a terminal command) on one
             # line or the note falls outside every listing.
@@ -1670,9 +2026,19 @@ class CheckpointManager:
         message = f"{reason}\n\n{TAKEN_AT_TRAILER}: {time.time():.6f}"
         commit_args = ["commit-tree", tree_sha, "-m", message, "--no-gpg-sign"]
         if has_ref:
-            commit_args = ["commit-tree", tree_sha, "-p", ref_commit, "-m", message, "--no-gpg-sign"]
+            commit_args = [
+                "commit-tree",
+                tree_sha,
+                "-p",
+                ref_commit,
+                "-m",
+                message,
+                "--no-gpg-sign",
+            ]
         ok_commit, new_sha, err = _run_git(
-            commit_args, store, working_dir,
+            commit_args,
+            store,
+            working_dir,
             index_file=index_file,
         )
         if not ok_commit or not new_sha:
@@ -1684,13 +2050,17 @@ class CheckpointManager:
         if has_ref:
             update_args = ["update-ref", ref, new_sha, ref_commit]
         ok_update, _, err = _run_git(
-            update_args, store, working_dir,
+            update_args,
+            store,
+            working_dir,
         )
         if not ok_update:
             logger.debug("Checkpoint update-ref failed: %s", err)
             return False
 
-        logger.debug("Checkpoint taken in %s: %s (%s)", working_dir, reason, new_sha[:8])
+        logger.debug(
+            "Checkpoint taken in %s: %s (%s)", working_dir, reason, new_sha[:8]
+        )
 
         # Count and size budgets share one failure boundary.
         if prune:
@@ -1715,7 +2085,10 @@ class CheckpointManager:
             return False
 
     def _stage_with_oversize_preflight(
-        self, store: Path, working_dir: str, index_file: Path,
+        self,
+        store: Path,
+        working_dir: str,
+        index_file: Path,
     ) -> tuple[bool, str]:
         """Stage the worktree without opening files already over the size cap."""
         add_args = _stage_all_args(store.parent, working_dir)
@@ -1728,16 +2101,22 @@ class CheckpointManager:
                 # git refuses command-line pathspecs beside --pathspec-from-file, so the
                 # store self-exclusion rides in the same file.
                 oversize_pathspec = self._write_oversize_pathspec(
-                    oversize + _store_pathspecs(store.parent, working_dir))
+                    oversize + _store_pathspecs(store.parent, working_dir)
+                )
                 add_args = ["add", "-A"]
-                add_args.extend([
-                    f"--pathspec-from-file={oversize_pathspec}",
-                    "--pathspec-file-nul",
-                ])
+                add_args.extend(
+                    [
+                        f"--pathspec-from-file={oversize_pathspec}",
+                        "--pathspec-file-nul",
+                    ]
+                )
         try:
             ok, _, err = _run_git(
-                add_args, store, working_dir,
-                timeout=_GIT_TIMEOUT * 2, index_file=index_file,
+                add_args,
+                store,
+                working_dir,
+                timeout=_GIT_TIMEOUT * 2,
+                index_file=index_file,
             )
             return ok, err
         finally:
@@ -1745,18 +2124,24 @@ class CheckpointManager:
                 _unlink_quiet(oversize_pathspec)
 
     def _oversize_paths_for_staging(
-        self, store: Path, working_dir: str, index_file: Path,
+        self,
+        store: Path,
+        working_dir: str,
+        index_file: Path,
     ) -> Optional[list[str]]:
         """Return tracked or untracked paths that Git must not open for staging."""
         ok, stdout, _ = _run_git(
             ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-            store, working_dir, index_file=index_file,
+            store,
+            working_dir,
+            index_file=index_file,
         )
         if not ok:
             return None
         abs_workdir = _normalize_path(working_dir)
         return [
-            rel for rel in stdout.split("\x00")
+            rel
+            for rel in stdout.split("\x00")
             if rel and self._exceeds_size_cap(abs_workdir / rel)
         ]
 
@@ -1776,7 +2161,10 @@ class CheckpointManager:
         return path
 
     def _drop_oversize_from_index(
-        self, store: Path, working_dir: str, index_file: Path,
+        self,
+        store: Path,
+        working_dir: str,
+        index_file: Path,
     ) -> bool:
         """Remove any staged file larger than ``max_file_size_mb`` from the index.
 
@@ -1787,7 +2175,9 @@ class CheckpointManager:
             return True
         ok, stdout, _ = _run_git(
             ["ls-files", "--cached", "-z"],
-            store, working_dir, index_file=index_file,
+            store,
+            working_dir,
+            index_file=index_file,
         )
         if not ok:
             return False
@@ -1800,23 +2190,24 @@ class CheckpointManager:
         # a threshold that drifted between the two would make a file both
         # absent from the checkpoint and not recognised as capped at restore,
         # which is precisely the deletion this change exists to prevent.
-        oversize = [
-            rel for rel in paths if self._exceeds_size_cap(abs_workdir / rel)
-        ]
+        oversize = [rel for rel in paths if self._exceeds_size_cap(abs_workdir / rel)]
         if not oversize:
             return True
         logger.debug(
             "Checkpoint: dropping %d oversize file(s) (>%d MB) from index",
-            len(oversize), self.max_file_size_mb,
+            len(oversize),
+            self.max_file_size_mb,
         )
         # Use --pathspec-from-file for safety with many paths.
         # Chunk into manageable batches.
         BATCH = 200
         for i in range(0, len(oversize), BATCH):
-            chunk = oversize[i:i + BATCH]
+            chunk = oversize[i : i + BATCH]
             ok, _, _ = _run_git(
                 ["update-index", "--force-remove", "--"] + chunk,
-                store, working_dir, index_file=index_file,
+                store,
+                working_dir,
+                index_file=index_file,
             )
             if not ok:
                 return False
@@ -1828,13 +2219,17 @@ class CheckpointManager:
         No further size round runs until that prune has reclaimed the last one."""
         from agent.checkpoints.pruning import Pruner, PruneError
 
-        pruner = Pruner(_run_git, store, working_dir, _GIT_TIMEOUT, _dir_size_bytes, _REFS_PREFIX)
+        pruner = Pruner(
+            _run_git, store, working_dir, _GIT_TIMEOUT, _dir_size_bytes, _REFS_PREFIX
+        )
         try:
             pruner.trim(ref, self.max_snapshots)
             if pruner.drop_one_round(self.max_total_size_mb * 1024 * 1024):
-                logger.warning("Checkpoint store exceeded checkpoints.max_total_size_mb (%d MB): dropped "
-                               "the oldest snapshot of every project; the next prune reclaims the space",
-                               self.max_total_size_mb)
+                logger.warning(
+                    "Checkpoint store exceeded checkpoints.max_total_size_mb (%d MB): dropped "
+                    "the oldest snapshot of every project; the next prune reclaims the space",
+                    self.max_total_size_mb,
+                )
         except (PruneError, OSError) as exc:
             logger.warning("Checkpoint pruning stopped: %s", exc)
 
