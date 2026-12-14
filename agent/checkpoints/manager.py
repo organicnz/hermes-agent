@@ -1936,10 +1936,6 @@ class CheckpointManager:
                 "Checkpoint could not drop newly excluded paths from the index"
             )
             return False
-        ok, err = self._stage_with_oversize_preflight(store, working_dir, index_file)
-        if not ok:
-            logger.debug("Checkpoint git-add failed: %s", err)
-            return False
         ok, err = _stage_with_lock_retry(
             lambda: self._stage_with_oversize_preflight(store, working_dir, index_file),
             index_file,

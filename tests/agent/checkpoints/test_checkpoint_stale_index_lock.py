@@ -14,19 +14,23 @@ tools below.
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from agent.checkpoints import manager as m
 from agent.checkpoints.manager import (
+    CheckpointManager,
     _clear_stale_index_lock,
     _index_lock_path,
     _index_path,
     _lock_holder_alive,
     _looks_like_lock_failure,
+    _project_hash,
     _record_checkpoint_failure,
     _run_git,
     _stage_with_lock_retry,
+    _store_path,
 )
 
 # Git's real stale-lock message quotes the lock path; for the per-project
@@ -100,6 +104,51 @@ def test_retry_proceeds_with_real_git_add_after_stale_lock(
     assert ".lock" in attempts[0]  # first attempt met the real stale lock
     assert not lock.exists()
     assert "Removed stale checkpoint index lock" in caplog.text
+
+
+@pytest.mark.live_system_guard_bypass  # real git in a sandboxed home; same pre-existing guard breakage as above
+def test_take_wiring_live_holder_loud_not_silent(tmp_path, monkeypatch, caplog):
+    """_take-level wiring regression test (rework B1): when a lock survives the
+    early clear (live holder), the staging site must go through the retry
+    wrapper — bounded attempts, error-level log, durable failures.jsonl signal.
+    Under the old bare-first-call wiring the single bare call died on the lock
+    with the debug swallow: 1 attempt, no signal — this test fails there."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home / ".hermes"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    work = tmp_path / "project"
+    work.mkdir()
+    (work / "main.py").write_text("print('hi')\n")
+    mgr = CheckpointManager(enabled=True, max_snapshots=50)
+    index_file = _index_path(_store_path(), _project_hash(str(work)))
+    index_file.parent.mkdir(parents=True, exist_ok=True)
+    lock = _index_lock_path(index_file)
+    lock.write_bytes(b"")
+    monkeypatch.setattr(
+        m, "_lock_holder_alive", lambda p: True
+    )  # lock survives early clear
+    monkeypatch.setattr(
+        m, "_unstage_excluded", lambda *a, **kw: True
+    )  # isolate the staging site
+    calls = []
+    real_stage = mgr._stage_with_oversize_preflight
+
+    def counting_stage(*a, **kw):
+        calls.append(1)
+        return real_stage(*a, **kw)
+
+    monkeypatch.setattr(mgr, "_stage_with_oversize_preflight", counting_stage)
+    with caplog.at_level("ERROR"):
+        ok = mgr._take(str(work), "live-holder wiring test")
+    assert ok is False
+    assert len(calls) == 3  # wrapper's bounded attempts; bare-first-call wiring gave 1
+    assert "Checkpoint staging failed" in caplog.text
+    assert lock.exists()  # holder-alive check refused removal
+    rec = json.loads((_store_path() / "failures.jsonl").read_text().strip())
+    assert rec["dir_hash"] == _project_hash(str(work))
 
 
 # ── Clause 2: live-holder lock → never removed; retry, then loud failure + signal
