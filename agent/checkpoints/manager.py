@@ -603,13 +603,14 @@ def _run_git(
     normalized_working_dir = _normalize_path(working_dir)
     if not normalized_working_dir.exists():
         msg = f"working directory not found: {normalized_working_dir}"
-        logger.error(
+        # Benign, stateless skip (no git runs): matches every other skip path's level.
+        logger.debug(
             "Git command skipped: %s (%s)", " ".join(["git"] + list(args)), msg
         )
         return False, "", msg
     if not normalized_working_dir.is_dir():
         msg = f"working directory is not a directory: {normalized_working_dir}"
-        logger.error(
+        logger.debug(
             "Git command skipped: %s (%s)", " ".join(["git"] + list(args)), msg
         )
         return False, "", msg
@@ -1062,6 +1063,37 @@ def _too_broad(abs_dir: str) -> bool:
     return Path(abs_dir) in {Path("/"), home, *home.parents}
 
 
+def _is_ephemeral_scratch(abs_dir: str) -> bool:
+    """True when ``abs_dir`` resolves to or under a Hermes ephemeral scratch root.
+
+    Scratch roots are ``<root>/cache/scratch`` and ``<root>/profiles/<profile>/cache/scratch``
+    for root ∈ {active Hermes home, ``~/.hermes``}.  Harness scratch holds agent scratch
+    files that are disposable within a day, so snapshotting them as a first-class project
+    only inflates the store — at cap scale a full-tree ``git add -A`` blows the staging
+    budget and leaves stale index locks.  Ancestor walk over the resolved path (not a
+    string suffix), so symlinked homes and a redirected ``HERMES_HOME`` are handled.
+    """
+    try:
+        resolved = Path(abs_dir).resolve()
+        roots = {
+            Path(root).resolve()
+            for root in (get_hermes_home(), Path.home() / ".hermes")
+        }
+    except OSError:
+        return False
+    for candidate in (resolved, *resolved.parents):
+        if candidate.name != "scratch" or candidate.parent.name != "cache":
+            continue
+        # <root>/cache/scratch
+        if candidate.parent.parent in roots:
+            return True
+        # <root>/profiles/<profile>/cache/scratch
+        profiles_level = candidate.parent.parent.parent
+        if profiles_level.name == "profiles" and profiles_level.parent in roots:
+            return True
+    return False
+
+
 def _dir_size_bytes(path: Path) -> int:
     """Best-effort recursive size in bytes.  Returns 0 on error."""
     total = 0
@@ -1278,6 +1310,14 @@ class CheckpointManager:
         # Skip root, home, and other overly broad directories
         if _too_broad(abs_dir):
             logger.debug("Checkpoint skipped: directory too broad (%s)", abs_dir)
+            return False
+
+        # Skip ephemeral harness scratch: disposable within a day, never a
+        # rollback target; staging it wholesale is what blew the budget.
+        if _is_ephemeral_scratch(abs_dir):
+            logger.debug(
+                "Checkpoint skipped: ephemeral scratch directory (%s)", abs_dir
+            )
             return False
 
         if abs_dir in self._checkpointed_dirs:
